@@ -1,4 +1,5 @@
 import io
+import json
 from google.oauth2.service_account import Credentials
 import gspread
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -28,9 +29,8 @@ def koneksi_gsheet():
       "https://googleapis.com",
       "https://googleapis.com",
   ]
-  creds = Credentials.from_service_account_info(
-      st.secrets["gcp_service_account"], scopes=scopes
-  )
+  info_json = json.loads(st.secrets["gcp_json"])
+  creds = Credentials.from_service_account_info(info_json, scopes=scopes)
   client = gspread.authorize(creds)
   return client.open_by_url(st.secrets["spreadsheet_url"]).sheet1
 
