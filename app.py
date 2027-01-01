@@ -1,5 +1,6 @@
 import io
-import os
+from google.oauth2.service_account import Credentials
+import gspread
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 import pandas as pd
@@ -10,51 +11,65 @@ st.markdown(
     "<style>.block-container{padding-top:1.5rem;padding-left:1.5rem;padding-right:1.5rem;max-width:100%;}</style>",
     unsafe_allow_html=True,
 )
-st.title("📊 Aplikasi Data Visit Toko")
+st.title("📊 Aplikasi Data Visit Toko (Cloud Sync)")
 
-NAMA_FILE = "data_visit.xlsx"
+URUTAN = {
+    "Brand Exclusive Shop": 1,
+    "RKA": 2,
+    "RMD": 3,
+    "WMD": 4,
+    "D2R": 5,
+    "SR": 6,
+}
 
+@st.cache_resource
+def koneksi_gsheet():
+  scopes = [
+      "https://googleapis.com",
+      "https://googleapis.com",
+  ]
+  creds = Credentials.from_service_account_info(
+      st.secrets["gcp_service_account"], scopes=scopes
+  )
+  client = gspread.authorize(creds)
+  return client.open_by_url(st.secrets["spreadsheet_url"]).sheet1
 
-def hitung_status(row):
-  visit, target = row["Visit times"], row["Target Visit times"]
-  if pd.isna(visit) or str(visit).strip() == "":
+def hitung_status(r):
+  v, t = r["Visit times"], r["Target Visit times"]
+  if pd.isna(v) or str(v).strip() == "":
     return "Not"
   try:
-    v_num = int(float(visit))
-    t_num = int(float(target)) if pd.notna(target) else 0
-    return "" if t_num == 0 else ("Yes" if v_num >= t_num else "Not")
+    vn, tn = int(float(v)), (int(float(t)) if pd.notna(t) else 0)
+    return "" if tn == 0 else ("Yes" if vn >= tn else "Not")
   except ValueError:
     return "Not"
 
-
-def baca_dan_rapikan(sumber):
-  is_csv = (hasattr(sumber, "name") and sumber.name.endswith(".csv")) or (
-      isinstance(sumber, str) and sumber.endswith(".csv")
-  )
-  df = pd.read_csv(sumber) if is_csv else pd.read_excel(sumber)
+def rapikan_df(df):
   df.columns = df.columns.str.strip()
   if "Region3" in df.columns:
     df = df[df["Region3"].astype(str).str.upper() != "TOTAL"].copy()
-  urutan = {
-      "Brand Exclusive Shop": 1,
-      "RKA": 2,
-      "RMD": 3,
-      "WMD": 4,
-      "D2R": 5,
-      "SR": 6,
-  }
-  df["Sort"] = df["Shop Type"].map(urutan).fillna(99)
+  df["Sort"] = df["Shop Type"].map(URUTAN).fillna(99)
   df = (
       df.sort_values(by=["Sort", "Shop Type", "Shop Name"])
       .drop(columns=["Sort"])
       .reset_index(drop=True)
   )
-  for col in ["Supervisor ID", "Target Visit times", "Visit times"]:
-    if col in df.columns:
-      df[col] = pd.to_numeric(df[col], errors="coerce").astype("Int64")
+  for c in ["Supervisor ID", "Target Visit times", "Visit times"]:
+    if c in df.columns:
+      df[c] = pd.to_numeric(df[c], errors="coerce").astype("Int64")
   df["Is Or Not Achieved"] = df.apply(hitung_status, axis=1)
   return df
 
+def simpan_ke_gsheet(ws, df):
+  df_simpan = df.copy()
+  for c in df_simpan.columns:
+    df_simpan[c] = df_simpan[c].apply(
+        lambda x: ""
+        if pd.isna(x)
+        else (int(x) if isinstance(x, (int, float)) else str(x))
+    )
+  ws.clear()
+  ws.update([df_simpan.columns.values.tolist()] + df_simpan.values.tolist())
 
 def tambah_baris_total(df_data):
   baris = {col: "" for col in df_data.columns}
@@ -66,7 +81,6 @@ def tambah_baris_total(df_data):
     if col in df_tot.columns:
       df_tot[col] = pd.to_numeric(df_tot[col], errors="coerce").astype("Int64")
   return df_tot
-
 
 def buat_excel_berwarna(df_data):
   df_exp = tambah_baris_total(df_data)
@@ -102,34 +116,37 @@ def buat_excel_berwarna(df_data):
     )
   return out.getvalue()
 
+ws_gsheet = koneksi_gsheet()
+data_gsheet = ws_gsheet.get_all_records()
 
-if os.path.exists(NAMA_FILE):
-  df_master = baca_dan_rapikan(NAMA_FILE)
+if len(data_gsheet) > 0:
+  df_master = rapikan_df(pd.DataFrame(data_gsheet))
 else:
   st.warning(
-      f"File **{NAMA_FILE}** belum ditemukan. Silakan unggah sekali di bawah ini:"
+      "Google Sheets masih kosong. Unggah file Excel/CSV awal sekali untuk mengisi database:"
   )
   up = st.file_uploader(
-      "Unggah file data kunjungan (Excel / CSV)",
-      type=["xlsx", "xls", "csv"],
-      key="up_awal",
+      "Unggah data awal:", type=["xlsx", "xls", "csv"], key="up_awal"
   )
   if up:
-    with open(NAMA_FILE, "wb") as f:
-      f.write(buat_excel_berwarna(baca_dan_rapikan(up)))
+    df_init = pd.read_csv(up) if up.name.endswith(".csv") else pd.read_excel(up)
+    simpan_ke_gsheet(ws_gsheet, rapikan_df(df_init))
     st.rerun()
   st.stop()
 
-with st.expander("🔄 Ganti / Timpa File Master (Opsional)"):
+with st.expander("🔄 Ganti / Timpa Data Google Sheets (Opsional)"):
   up_baru = st.file_uploader(
       "Unggah file baru:", type=["xlsx", "xls", "csv"], key="up_ganti"
   )
   if up_baru:
-    with open(NAMA_FILE, "wb") as f:
-      f.write(buat_excel_berwarna(baca_dan_rapikan(up_baru)))
+    df_ganti = (
+        pd.read_csv(up_baru)
+        if up_baru.name.endswith(".csv")
+        else pd.read_excel(up_baru)
+    )
+    simpan_ke_gsheet(ws_gsheet, rapikan_df(df_ganti))
     st.rerun()
 
-# --- 5 KARTU RINGKASAN TERPISAH + PERSENTASE DI BAWAH ACHIEVED (YES) ---
 t_toko = len(df_master)
 s_tgt = int(df_master["Target Visit times"].sum(skipna=True))
 s_vis = int(df_master["Visit times"].sum(skipna=True))
@@ -150,7 +167,7 @@ m4.metric(
 m5.metric("Not Achieved (Not)", f"{t_not}")
 st.divider()
 
-st.subheader("1️⃣ Isi / Edit Data (Tersimpan Otomatis)")
+st.subheader("1️⃣ Isi / Edit Data (Tersimpan Permanen ke Google Sheets)")
 f1, f2, f3, f4 = st.columns([2, 1.5, 1.5, 1.5])
 q = f1.text_input(
     "Filter Shop Name / ID:", placeholder="Ketik GSK, LMG, nama toko..."
@@ -211,11 +228,7 @@ df_ed = st.data_editor(
     column_config=cfg,
 )
 
-df_baru = (
-    df_ed.reset_index(drop=True).copy()
-    if no_flt
-    else df_master.copy()
-)
+df_baru = df_ed.reset_index(drop=True).copy() if no_flt else df_master.copy()
 if not no_flt:
   df_baru.update(df_ed)
 for col in ["Supervisor ID", "Target Visit times", "Visit times"]:
@@ -224,13 +237,11 @@ for col in ["Supervisor ID", "Target Visit times", "Visit times"]:
 df_baru["Is Or Not Achieved"] = df_baru.apply(hitung_status, axis=1)
 
 if not df_baru.equals(df_master):
-  with open(NAMA_FILE, "wb") as f:
-    f.write(buat_excel_berwarna(df_baru))
+  simpan_ke_gsheet(ws_gsheet, df_baru)
   st.rerun()
 
 st.subheader("2️⃣ Preview Hasil Jadi Lengkap (Termasuk Baris TOTAL)")
 df_prev = tambah_baris_total(df_master)
-
 
 def warnai(r):
   if str(r["Region3"]).upper() == "TOTAL":
@@ -239,7 +250,6 @@ def warnai(r):
     ] * len(r)
   bg = "#F2F2F2" if r.name % 2 == 0 else "#FFFFFF"
   return [f"background-color: {bg}; color: #000000"] * len(r)
-
 
 fmt = {
     c: (lambda x: "" if pd.isna(x) else f"{int(x)}")
@@ -265,5 +275,9 @@ st.dataframe(
     column_config=cfg,
 )
 
-with open(NAMA_FILE, "rb") as f:
-  st.download_button("📥 Download Excel (.xlsx)", f.read(), "Laporan_Visit.xlsx")
+st.download_button(
+    "📥 Download Excel (.xlsx)",
+    buat_excel_berwarna(df_master),
+    "Laporan_Visit.xlsx",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+)
